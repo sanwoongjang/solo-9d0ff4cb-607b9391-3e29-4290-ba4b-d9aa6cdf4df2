@@ -1,0 +1,15 @@
+services:
+  vibration-review:
+    build: .
+    image: vibration-review:latest
+    container_name: vibration-review
+    ports:
+      - "8000:8000"
+    environment:
+      VIBRATION_DATA_ROOT: /data
+    volumes:
+      - vibration-data:/data
+    restart: unless-stopped
+
+volumes:
+  vibration-data:

@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>风机振动记录复核</title>
+  <style>
+    :root { --line:#d0d7de; --muted:#656d76; --accent:#0969da; --ok:#1a7f37; --warn:#9a6700; --err:#cf222e; }
+    * { box-sizing: border-box; }
+    body { font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; margin: 0; padding: 24px; color: #1f2328; background: #f6f8fa; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    .sub { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+    .card { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+    .card h2 { font-size: 15px; margin: 0 0 12px; }
+    label { font-size: 13px; color: var(--muted); display: block; margin: 8px 0 4px; }
+    input[type=text], input[type=number] { width: 100%; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 14px; }
+    .row { display: flex; gap: 8px; align-items: end; }
+    .row > div { flex: 1; }
+    button { padding: 7px 14px; border: 1px solid var(--line); border-radius: 6px; background: #f6f8fa; cursor: pointer; font-size: 14px; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.danger { background: #fff; border-color: var(--err); color: var(--err); }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+    th, td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; }
+    th { background: #f6f8fa; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; }
+    .pill.skipped { background: #fff8c5; color: var(--warn); }
+    .pill.open { background: #dafbe1; color: var(--ok); }
+    .msg { margin-top: 10px; padding: 8px 12px; border-radius: 6px; font-size: 13px; display: none; }
+    .msg.show { display: block; }
+    .msg.ok { background: #dafbe1; color: var(--ok); }
+    .msg.err { background: #ffebe9; color: var(--err); }
+    .msg.warn { background: #fff8c5; color: var(--warn); }
+    ul.files { margin: 6px 0 0; padding-left: 18px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .full { grid-column: 1 / -1; }
+    .preview { border: 1px dashed var(--accent); border-radius: 6px; padding: 10px; margin-top: 10px; display: none; background: #ddf4ff; }
+    .preview.show { display: block; }
+  </style>
+</head>
+<body>
+  <h1>风机振动记录复核</h1>
+  <div class="sub">按班次分段的本地 CSV · 快照式版本：每次查询的段范围与读数来自同一版本 · 数据版本 <b id="data-version">-</b></div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>① 振动值区间查询（mm/s，闭区间）</h2>
+      <div class="row">
+        <div>
+          <label>下限</label>
+          <input type="number" id="q-low" step="0.1" value="4.0" />
+        </div>
+        <div>
+          <label>上限</label>
+          <input type="number" id="q-high" step="0.1" value="6.0" />
+        </div>
+        <button class="primary" id="btn-query">查询</button>
+      </div>
+      <div id="query-msg" class="msg"></div>
+      <div id="query-result" style="display:none">
+        <p class="muted">命中版本：v<span id="r-version"></span> · 命中 <b id="r-count"></b> 条</p>
+        <table>
+          <thead><tr><th>记录号</th><th>班次</th><th>振动值</th><th>备注</th></tr></thead>
+          <tbody id="r-hits"></tbody>
+        </table>
+        <p style="margin-top:12px"><b>剪枝（未打开）的段：</b></p>
+        <div id="r-skipped"></div>
+        <p style="margin-top:8px"><b>实际打开的文件：</b></p>
+        <ul class="files mono" id="r-files"></ul>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>② 按记录号更正读数</h2>
+      <label>记录号</label>
+      <div class="row">
+        <input type="text" id="c-id" placeholder="例如 R0003" value="R0003" />
+        <button id="btn-lookup">读取当前值</button>
+      </div>
+      <div id="correct-preview" class="preview">
+        <div>当前版本 v<span id="p-version"></span> · 记录 <b id="p-id"></b>（<span id="p-shift"></span>）当前读数 <b id="p-old"></b> mm/s</div>
+        <label style="margin-top:8px">更正后读数</label>
+        <input type="number" id="c-value" step="0.1" />
+        <label style="margin-top:8px"><input type="checkbox" id="c-fail" /> 模拟更正失败（不发布新版本，旧读数/旧范围保留）</label>
+        <div class="row" style="margin-top:10px">
+          <button class="primary" id="btn-submit">确认提交更正</button>
+          <button id="btn-cancel">取消（先去试查）</button>
+        </div>
+        <p class="muted" style="margin-bottom:0">提示：读取当前值后可先暂停，去左侧试查，再回来提交或勾选模拟失败。</p>
+      </div>
+      <div id="correct-msg" class="msg"></div>
+    </div>
+
+    <div class="card full">
+      <h2>③ 当前版本各段范围（manifest，用于查询剪枝）</h2>
+      <table>
+        <thead><tr><th>段（班次）</th><th>CSV 文件</th><th>当前最小值</th><th>当前最大值</th><th>记录数</th></tr></thead>
+        <tbody id="seg-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
