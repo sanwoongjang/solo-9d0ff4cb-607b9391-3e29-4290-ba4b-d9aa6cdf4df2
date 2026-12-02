@@ -29,6 +29,9 @@
     .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; }
     .pill.skipped { background: #fff8c5; color: var(--warn); }
     .pill.open { background: #dafbe1; color: var(--ok); }
+    .pill.forced { background: #ffe1cc; color: #bc4c00; }
+    .pill.off { background: #ffebe9; color: var(--err); }
+    .pill.on { background: #dafbe1; color: var(--ok); }
     .msg { margin-top: 10px; padding: 8px 12px; border-radius: 6px; font-size: 13px; display: none; }
     .msg.show { display: block; }
     .msg.ok { background: #dafbe1; color: var(--ok); }
@@ -68,6 +71,8 @@
         </table>
         <p style="margin-top:12px"><b>剪枝（未打开）的段：</b></p>
         <div id="r-skipped"></div>
+        <p style="margin-top:8px"><b>停用剪枝而强制打开的段（范围不相交仍读取）：</b></p>
+        <div id="r-forced"></div>
         <p style="margin-top:8px"><b>实际打开的文件：</b></p>
         <ul class="files mono" id="r-files"></ul>
       </div>
@@ -94,10 +99,29 @@
       <div id="correct-msg" class="msg"></div>
     </div>
 
+    <div class="card">
+      <h2>③ 段范围核查（接手旧数据卷）</h2>
+      <p class="muted" style="margin-top:0">用同一版清单与 CSV 逐行比对；发现范围外读数且核查版仍为当前版时，停用该班次剪枝——之后即使区间与段范围不相交也会打开该文件，其他班次照常剪枝。</p>
+      <label>选择班次（段）</label>
+      <div class="row">
+        <input type="text" id="v-shift" placeholder="例如 晚班 / evening.csv" value="晚班" />
+        <button class="primary" id="btn-verify">开始核查</button>
+      </div>
+      <div id="verify-msg" class="msg"></div>
+      <div id="verify-result" style="display:none">
+        <p class="muted">核查版本：v<span id="v-version"></span> · 当前版本：v<span id="v-current"></span> · 段 <b id="v-name"></b> 声明范围 <b id="v-range"></b></p>
+        <p id="v-action"></p>
+        <table>
+          <thead><tr><th>版号</th><th>记录号</th><th>记录行号</th><th>实际读数</th><th>段声明范围</th></tr></thead>
+          <tbody id="v-violations"></tbody>
+        </table>
+      </div>
+    </div>
+
     <div class="card full">
-      <h2>③ 当前版本各段范围（manifest，用于查询剪枝）</h2>
+      <h2>④ 当前版本各段范围（manifest，用于查询剪枝）</h2>
       <table>
-        <thead><tr><th>段（班次）</th><th>CSV 文件</th><th>当前最小值</th><th>当前最大值</th><th>记录数</th></tr></thead>
+        <thead><tr><th>段（班次）</th><th>CSV 文件</th><th>当前最小值</th><th>当前最大值</th><th>记录数</th><th>剪枝状态</th></tr></thead>
         <tbody id="seg-body"></tbody>
       </table>
     </div>

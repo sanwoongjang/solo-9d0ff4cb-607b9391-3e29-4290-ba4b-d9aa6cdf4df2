@@ -11,6 +11,8 @@ from flask import Flask, jsonify, render_template, request
 from .store import (
     InvalidVibration,
     RecordNotFound,
+    SegmentReadError,
+    ShiftNotFound,
     SimulatedFailure,
     SnapshotStore,
     StoreError,
@@ -36,8 +38,9 @@ def create_app(data_root: str | None = None) -> Flask:
 
     @app.get("/api/segments")
     def api_segments():
-        """返回当前版本的全部段及其当前 min/max。"""
+        """返回当前版本的全部段及其当前 min/max 与剪枝停用状态。"""
         snap = store.current()
+        disabled = store.pruning_disabled_filenames()
         return jsonify(
             {
                 "version": snap.version,
@@ -49,6 +52,8 @@ def create_app(data_root: str | None = None) -> Flask:
                         "max_value": s.max_value,
                         "record_count": s.record_count,
                         "path": s.path,
+                        "pruning_disabled": s.filename in disabled,
+                        "pruning_reason": store.pruning_reason(s.filename),
                     }
                     for s in snap.segments
                 ],
@@ -75,6 +80,7 @@ def create_app(data_root: str | None = None) -> Flask:
                 "opened_files": result.opened_files,
                 "skipped_segments": result.skipped_segments,
                 "considered_segments": result.considered_segments,
+                "forced_segments": result.forced_segments,
             }
         )
 
@@ -102,6 +108,22 @@ def create_app(data_root: str | None = None) -> Flask:
             return jsonify({"error": str(exc), "kind": "simulated_failure"}), 500
         except StoreError as exc:
             return jsonify({"error": str(exc), "kind": "store_error"}), 400
+        return jsonify(result)
+
+    @app.post("/api/verify")
+    def api_verify():
+        """段范围核查：同版 manifest 与 CSV 比对，必要时停用该班次剪枝。"""
+        payload = request.get_json(silent=True) or {}
+        shift = str(payload.get("shift", "")).strip()
+        if not shift:
+            return jsonify({"error": "请选择要核查的班次", "kind": "missing_shift"}), 400
+        try:
+            result = store.verify_shift(shift)
+        except ShiftNotFound as exc:
+            return jsonify({"error": str(exc), "kind": "shift_not_found"}), 404
+        except SegmentReadError as exc:
+            # 读文件失败：提示原因，查询策略照旧（状态未做任何改动）
+            return jsonify({"error": str(exc), "kind": "segment_read_error"}), 500
         return jsonify(result)
 
     return app

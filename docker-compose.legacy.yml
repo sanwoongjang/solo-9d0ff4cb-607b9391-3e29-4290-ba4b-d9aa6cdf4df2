@@ -1,0 +1,17 @@
+# 演示"接手旧数据卷"的 Compose 覆盖文件：
+#   docker compose -f docker-compose.yml -f docker-compose.legacy.yml up --build
+# 首次在全新命名卷上播种遗留样例（晚班 manifest 段范围过期、与 CSV 实际读数不符）。
+# 注意：卷里已有 CURRENT 时不会覆盖；要重放演示请先 docker compose down -v 清卷。
+services:
+  vibration-review:
+    environment:
+      VIBRATION_LEGACY_SEED: "1"
+    # 与默认服务使用不同容器名/端口，避免和常规实例冲突；卷独立，可随时清掉
+    container_name: vibration-review-legacy
+    ports:
+      - "8001:8000"
+    volumes:
+      - vibration-legacy-data:/data
+
+volumes:
+  vibration-legacy-data:

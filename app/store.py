@@ -19,10 +19,14 @@ import os
 import shutil
 import tempfile
 import threading
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, FrozenSet, List, Optional
 
-from .sample_data import COLUMNS, write_seed
+from .sample_data import COLUMNS, write_legacy_seed, write_seed
+
+# 剪枝停用状态的持久化文件（位于数据卷根目录，与 CURRENT 平级）。
+# 停用按"核查时的版本号 + 段文件名"记录；重启后重新载入，换版（更正发布）即作废。
+PRUNING_STATE_FILENAME = "pruning_disabled.json"
 
 
 class StoreError(Exception):
@@ -39,6 +43,14 @@ class InvalidVibration(StoreError):
 
 class SimulatedFailure(StoreError):
     """按请求模拟的更正失败。"""
+
+
+class ShiftNotFound(StoreError):
+    """核查的班次（段）在当前版本中不存在。"""
+
+
+class SegmentReadError(StoreError):
+    """核查时读取段 CSV 失败；此时不改动任何查询策略。"""
 
 
 @dataclass(frozen=True)
@@ -63,6 +75,26 @@ class Snapshot:
 
 
 @dataclass(frozen=True)
+class PruningState:
+    """剪枝停用状态：仅对 ``version`` 这一版中 ``disabled_files`` 列出的段生效。
+
+    引用整体不可变；停用/换版时整体替换，查询线程无需加锁即可安全读取。
+    """
+
+    version: int
+    disabled_files: FrozenSet[str] = frozenset()
+    # 段文件名 → 停用原因（核查证据），便于页面与审计追溯
+    reasons: Dict[str, str] = field(default_factory=dict)
+
+    def is_disabled(self, seg: Segment, version: int) -> bool:
+        """该段在指定版本上是否已停用剪枝（停用后即使不相交也必须打开）。"""
+        return self.version == version and seg.filename in self.disabled_files
+
+
+EMPTY_PRUNING = PruningState(version=0, disabled_files=frozenset(), reasons={})
+
+
+@dataclass(frozen=True)
 class QueryResult:
     version: int
     low: float
@@ -71,6 +103,8 @@ class QueryResult:
     opened_files: List[str]
     skipped_segments: List[Dict[str, float]]
     considered_segments: List[Dict[str, float]]
+    # 因停用剪枝而被强制打开的段（其 min/max 与查询区间本不相交）
+    forced_segments: List[Dict[str, float]]
 
 
 class SnapshotStore:
@@ -79,13 +113,80 @@ class SnapshotStore:
         self._lock = threading.Lock()
         os.makedirs(os.path.join(self.data_root, "versions"), exist_ok=True)
         if not os.path.exists(os.path.join(self.data_root, "CURRENT")):
-            write_seed(self.data_root, version=1)
+            # 正常播种可信样例；显式要求时播种"旧数据卷"遗留样例（manifest 范围过期）
+            if os.environ.get("VIBRATION_LEGACY_SEED", "").strip().lower() in {"1", "true", "yes"}:
+                write_legacy_seed(self.data_root, version=1)
+            else:
+                write_seed(self.data_root, version=1)
         self._snapshot = self._load_snapshot(self._read_current_version())
+        self._pruning = self._load_pruning_state(self._snapshot.version)
 
     # ------------------------------------------------------------------ 内部
     def _read_current_version(self) -> int:
         with open(os.path.join(self.data_root, "CURRENT"), "r", encoding="utf-8") as f:
             return int(f.read().strip())
+
+    @property
+    def _pruning_state_path(self) -> str:
+        return os.path.join(self.data_root, PRUNING_STATE_FILENAME)
+
+    def _load_pruning_state(self, current_version: int) -> PruningState:
+        """重启后恢复剪枝停用状态。
+
+        文件缺失/损坏一律按"无停用"处理，绝不阻塞启动；状态里记录的版本号
+        与当前版不一致时（未换版重启不会发生），停用记录整体作废。
+        """
+        path = self._pruning_state_path
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            version = int(payload["version"])
+            disabled = frozenset(str(name) for name in payload.get("disabled_files", []))
+            reasons = {
+                str(k): str(v) for k, v in (payload.get("reasons") or {}).items()
+            }
+        except (FileNotFoundError, KeyError, ValueError, TypeError, json.JSONDecodeError):
+            return EMPTY_PRUNING
+        if version != current_version:
+            # 已换版：旧停用记录不再适用（正常换版时该文件会被直接重置）
+            return EMPTY_PRUNING
+        return PruningState(
+            version=version,
+            disabled_files=disabled,
+            reasons={k: v for k, v in reasons.items() if k in disabled},
+        )
+
+    def _write_pruning_state(self, state: PruningState) -> None:
+        """原子落盘剪枝停用状态（调用方须持有写锁）。"""
+        payload = {
+            "version": state.version,
+            "disabled_files": sorted(state.disabled_files),
+            "reasons": state.reasons,
+        }
+        tmp_path = os.path.join(
+            self.data_root, f".{PRUNING_STATE_FILENAME}.tmp.{os.getpid()}"
+        )
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, self._pruning_state_path)
+
+    def _reset_pruning_state(self) -> None:
+        """更正发布新版本后停用状态作废（调用方须持有写锁）。"""
+        self._pruning = EMPTY_PRUNING
+        self._write_pruning_state(EMPTY_PRUNING)
+
+    def pruning_disabled_filenames(self) -> FrozenSet[str]:
+        """当前版本上已停用剪枝的段文件名集合（快照式读取，无需加锁）。"""
+        state, snap = self._pruning, self._snapshot
+        if state.version != snap.version:
+            return frozenset()
+        return state.disabled_files
+
+    def pruning_reason(self, filename: str) -> Optional[str]:
+        state, snap = self._pruning, self._snapshot
+        if state.version != snap.version:
+            return None
+        return state.reasons.get(filename)
 
     def _load_snapshot(self, version: int) -> Snapshot:
         vdir = os.path.join(self.data_root, "versions", f"v{version:06d}")
@@ -131,25 +232,35 @@ class SnapshotStore:
 
         先以当前快照中每段的 min/max 做剪枝（不相交的段根本不打开），
         再打开剩余段 CSV 逐行过滤。命中记录、实际打开文件、段范围全部来自同一快照。
+
+        已被核查停用剪枝的段（见 :meth:`verify_shift`）即使其 min/max 与区间
+        不相交也强制打开，避免"段范围说谎"时漏掉实际读数；其他班次照常剪枝。
         """
         if low > high:
             raise StoreError("查询下限不得大于上限")
         snap = self._snapshot  # 整次查询固定同一版
+        pruning = self._pruning  # 同一时刻的停用状态，引用不可变
         hits: List[Dict[str, Any]] = []
         opened_files: List[str] = []
         skipped: List[Dict[str, float]] = []
         considered: List[Dict[str, float]] = []
+        forced: List[Dict[str, float]] = []
 
         for seg in snap.segments:
+            disabled = pruning.is_disabled(seg, snap.version)
             seg_info = {
                 "name": seg.name,
                 "filename": seg.filename,
                 "min_value": seg.min_value,
                 "max_value": seg.max_value,
+                "pruning_disabled": disabled,
             }
             if seg.disjoint(low, high):
-                skipped.append(seg_info)
-                continue
+                if not disabled:
+                    skipped.append(seg_info)
+                    continue
+                # 剪枝已停用：范围不相交也要读该文件
+                forced.append(seg_info)
             considered.append(seg_info)
             opened_files.append(seg.path)
             for row in self._read_csv(seg.path):
@@ -174,7 +285,120 @@ class SnapshotStore:
             opened_files=opened_files,
             skipped_segments=skipped,
             considered_segments=considered,
+            forced_segments=forced,
         )
+
+    # ------------------------------------------------------------------ 核查
+    def _find_segment(self, snap: Snapshot, shift: str) -> Segment:
+        for seg in snap.segments:
+            if seg.name == shift or seg.filename == shift:
+                return seg
+        raise ShiftNotFound(
+            f"当前版本 v{snap.version} 中找不到班次/段 {shift!r}，"
+            f"可选：{', '.join(s.name for s in snap.segments)}"
+        )
+
+    def audit_shift(self, shift: str) -> Dict[str, Any]:
+        """只读核查：用同一版清单（manifest 段范围）和 CSV 逐行比对。
+
+        找出读数落在该段声明 min/max 之外的记录。核查期间不持写锁、
+        不修改任何状态，查询与更正可照常完成。读文件失败抛
+        :class:`SegmentReadError`，查询策略保持不变。
+        """
+        snap = self._snapshot
+        seg = self._find_segment(snap, shift)
+        try:
+            rows = self._read_csv(seg.path)
+        except OSError as exc:
+            raise SegmentReadError(
+                f"核查读取段文件失败（{seg.name} {seg.path}）：{exc}；"
+                "本次未改动任何查询策略，剪枝照旧。"
+            ) from exc
+
+        violations: List[Dict[str, Any]] = []
+        for index, row in enumerate(rows, start=1):
+            try:
+                value = float(row["vibration"])
+            except (TypeError, ValueError) as exc:
+                raise SegmentReadError(
+                    f"段文件 {seg.path} 第 {index} 行读数无法解析："
+                    f"{row.get('vibration')!r}（{exc}）；本次未改动任何查询策略。"
+                ) from exc
+            if value < seg.min_value or value > seg.max_value:
+                violations.append(
+                    {
+                        "record_id": row["record_id"],
+                        "row_number": index,
+                        "vibration": value,
+                        "segment": seg.name,
+                        "declared_range": [seg.min_value, seg.max_value],
+                    }
+                )
+        return {
+            "version": snap.version,
+            "shift": seg.name,
+            "filename": seg.filename,
+            "path": seg.path,
+            "declared_min": seg.min_value,
+            "declared_max": seg.max_value,
+            "record_count": len(rows),
+            "violations": violations,
+        }
+
+    def verify_shift(self, shift: str) -> Dict[str, Any]:
+        """核查班次并在满足条件时停用该班次的剪枝。
+
+        规则：
+        * 找到范围外读数且**核查的版本仍为当前版** → 停用该段剪枝并持久化；
+        * 核查期间更正先发布（版本已变）→ 不动策略，仍返回核查版号与证据，
+          新版查询照旧（新版 manifest 已由全量行重算，剪枝照旧）；
+        * 未发现范围外读数 → 不变更任何状态。
+        """
+        audit = self.audit_shift(shift)  # 只读、无锁
+        audited_version = audit["version"]
+        filename = audit["filename"]
+        violations = audit["violations"]
+
+        with self._lock:
+            current = self._snapshot
+            still_current = current.version == audited_version
+            current_seg = next(
+                (s for s in current.segments if s.filename == filename), None
+            )
+            previously_disabled = (
+                still_current
+                and current_seg is not None
+                and self._pruning.is_disabled(current_seg, current.version)
+            )
+
+            action = "unchanged"
+            if violations and still_current:
+                disabled = set(self._pruning.disabled_files)
+                reasons = dict(self._pruning.reasons)
+                disabled.add(filename)
+                sample = ", ".join(
+                    f"{v['record_id']}={v['vibration']}" for v in violations
+                )
+                reasons[filename] = (
+                    f"v{audited_version} 核查发现 {len(violations)} 条读数超出声明范围 "
+                    f"[{audit['declared_min']}, {audit['declared_max']}]：{sample}"
+                )
+                new_state = PruningState(
+                    version=current.version,
+                    disabled_files=frozenset(disabled),
+                    reasons=reasons,
+                )
+                self._write_pruning_state(new_state)
+                self._pruning = new_state
+                action = "unchanged" if previously_disabled else "disabled"
+            elif violations and not still_current:
+                action = "stale_version"
+
+        audit["current_version"] = self._snapshot.version
+        audit["still_current"] = still_current
+        audit["pruning_disabled"] = bool(violations) and still_current
+        audit["action"] = action
+        return audit
 
     # ------------------------------------------------------------------ 更正
     def correct(
@@ -289,6 +513,9 @@ class SnapshotStore:
                 os.replace(tmp_current, os.path.join(self.data_root, "CURRENT"))
 
                 self._snapshot = self._load_snapshot(new_version)
+                # 换版即新版本：新版 manifest 由全量行重算，剪枝恢复照常；
+                # 旧版的剪枝停用记录作废并落盘，重启后同样按新版查询。
+                self._reset_pruning_state()
             except BaseException:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 raise

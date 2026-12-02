@@ -12,9 +12,13 @@ import threading
 import unittest
 
 from app import create_app
+from app.sample_data import write_legacy_seed
 from app.store import (
+    EMPTY_PRUNING,
     InvalidVibration,
     RecordNotFound,
+    SegmentReadError,
+    ShiftNotFound,
     SimulatedFailure,
     SnapshotStore,
 )
@@ -228,6 +232,293 @@ class HttpApiTests(unittest.TestCase):
     def test_bad_query_params(self):
         resp = self.client.get("/api/query?low=a&high=b")
         self.assertEqual(resp.status_code, 400)
+
+
+class LegacyStoreTestBase(StoreTestBase):
+    """在 setUp 中改播"遗留数据卷"（晚班 manifest 范围过期）。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data_root = os.path.join(self.tmp.name, "data")
+        os.makedirs(os.path.join(self.data_root, "versions"), exist_ok=True)
+        write_legacy_seed(self.data_root, version=1)
+        self.store = SnapshotStore(self.data_root)
+
+
+class VerifyPruningTests(LegacyStoreTestBase):
+    def test_legacy_seed_has_stale_range_but_real_reading_outside(self):
+        snap = self.store.current()
+        evening = self.seg(snap, "晚班")
+        # manifest 声称晚班范围 [3.6, 6.0]，CSV 里 R0008 实际是 7.1
+        self.assertEqual((evening.min_value, evening.max_value), (3.6, 6.0))
+        record = self.store.get_record("R0008")
+        self.assertEqual(record["vibration"], 7.1)
+
+    def test_query_before_verify_misses_reading_due_to_pruning(self):
+        # [6.5, 9.0] 与晚班声明范围不相交 → 晚班被剪枝，R0008 漏查
+        result = self.store.query(6.5, 9.0)
+        self.assertIn("晚班", [s["name"] for s in result.skipped_segments])
+        self.assertNotIn("R0008", {h["record_id"] for h in result.hits})
+        self.assertEqual(result.forced_segments, [])
+
+    def test_verify_lists_out_of_range_evidence_and_disables_pruning(self):
+        audit = self.store.verify_shift("晚班")
+        self.assertEqual(audit["version"], 1)
+        self.assertTrue(audit["still_current"])
+        self.assertEqual(audit["action"], "disabled")
+        self.assertTrue(audit["pruning_disabled"])
+        self.assertEqual(len(audit["violations"]), 1)
+        evidence = audit["violations"][0]
+        self.assertEqual(evidence["record_id"], "R0008")
+        self.assertEqual(evidence["row_number"], 4)
+        self.assertEqual(evidence["vibration"], 7.1)
+        self.assertEqual(evidence["declared_range"], [3.6, 6.0])
+        # 状态已持久化
+        with open(os.path.join(self.data_root, "pruning_disabled.json"), encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertEqual(persisted["version"], 1)
+        self.assertIn("evening.csv", persisted["disabled_files"])
+
+    def test_query_after_verify_opens_disjoint_segment_and_hits(self):
+        self.store.verify_shift("晚班")
+        result = self.store.query(6.5, 9.0)
+        # 晚班不再出现在剪枝列表，而是强制打开
+        self.assertNotIn("晚班", [s["name"] for s in result.skipped_segments])
+        self.assertEqual([s["name"] for s in result.forced_segments], ["晚班"])
+        self.assertTrue(any(p.endswith("evening.csv") for p in result.opened_files))
+        self.assertIn("R0008", {h["record_id"] for h in result.hits})
+        # 其他班次照常剪枝：白班范围 [2.4,6.2] 与 [6.5,9.0] 不相交，仍被剪
+        self.assertIn("白班", [s["name"] for s in result.skipped_segments])
+
+    def test_verify_clean_segment_changes_nothing(self):
+        # 白班 manifest 与 CSV 一致
+        audit = self.store.verify_shift("白班")
+        self.assertEqual(audit["violations"], [])
+        self.assertEqual(audit["action"], "unchanged")
+        self.assertFalse(audit["pruning_disabled"])
+        self.assertFalse(os.path.exists(os.path.join(self.data_root, "pruning_disabled.json")))
+        result = self.store.query(6.5, 9.0)
+        self.assertIn("白班", [s["name"] for s in result.skipped_segments])
+
+    def test_repeat_verify_is_idempotent(self):
+        first = self.store.verify_shift("晚班")
+        second = self.store.verify_shift("晚班")
+        self.assertEqual(first["action"], "disabled")
+        self.assertEqual(second["action"], "unchanged")  # 已停用，不重复变更
+        self.assertTrue(second["pruning_disabled"])
+        result = self.store.query(6.5, 9.0)
+        self.assertEqual([s["name"] for s in result.forced_segments], ["晚班"])
+
+    def test_verify_unknown_shift_raises(self):
+        with self.assertRaises(ShiftNotFound):
+            self.store.verify_shift("不存在的班")
+
+    def test_verify_read_failure_keeps_query_strategy(self):
+        evening = self.seg(self.store.current(), "晚班")
+        original_read_csv = self.store._read_csv
+
+        def flaky_read(path):
+            if path == evening.path:
+                raise OSError("模拟磁盘读取失败")
+            return original_read_csv(path)
+
+        self.store._read_csv = flaky_read
+        with self.assertRaises(SegmentReadError):
+            self.store.verify_shift("晚班")
+        self.store._read_csv = original_read_csv
+        # 没有任何停用状态落盘，查询策略照旧：晚班依旧被剪枝
+        self.assertFalse(os.path.exists(os.path.join(self.data_root, "pruning_disabled.json")))
+        result = self.store.query(6.5, 9.0)
+        self.assertIn("晚班", [s["name"] for s in result.skipped_segments])
+        self.assertEqual(result.forced_segments, [])
+
+    def test_disabled_pruning_survives_restart_without_version_change(self):
+        self.store.verify_shift("晚班")
+        # 模拟重启：同数据卷重新构造 store（CURRENT 仍指向 v1）
+        reopened = SnapshotStore(self.data_root)
+        self.assertEqual(reopened.current().version, 1)
+        self.assertIn("evening.csv", reopened.pruning_disabled_filenames())
+        result = reopened.query(6.5, 9.0)
+        self.assertEqual([s["name"] for s in result.forced_segments], ["晚班"])
+        self.assertIn("R0008", {h["record_id"] for h in result.hits})
+
+    def test_correction_publishes_new_version_and_resets_pruning(self):
+        self.store.verify_shift("晚班")
+        info = self.store.correct("R0001", 2.5)
+        self.assertEqual(info["version"], 2)
+        # 新版 manifest 重算，剪枝恢复照常
+        self.assertEqual(self.store.pruning_disabled_filenames(), frozenset())
+        with open(os.path.join(self.data_root, "pruning_disabled.json"), encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertEqual(persisted["disabled_files"], [])
+        result = self.store.query(6.5, 9.0)
+        # 晚班新版范围 [3.6,7.1] 与 [6.5,9.0] 相交，正常参与过滤（非强制）
+        self.assertEqual(result.forced_segments, [])
+        self.assertIn("晚班", [s["name"] for s in result.considered_segments])
+
+    def test_restart_after_new_version_does_not_restore_stale_disable(self):
+        self.store.verify_shift("晚班")
+        self.store.correct("R0001", 2.5)  # 发布 v2，停用作废
+        reopened = SnapshotStore(self.data_root)
+        self.assertEqual(reopened.current().version, 2)
+        self.assertEqual(reopened.pruning_disabled_filenames(), frozenset())
+
+    def test_corrupt_pruning_state_file_is_ignored_on_restart(self):
+        self.store.verify_shift("晚班")
+        with open(os.path.join(self.data_root, "pruning_disabled.json"), "w", encoding="utf-8") as f:
+            f.write("{损坏的 JSON")
+        reopened = SnapshotStore(self.data_root)
+        self.assertEqual(reopened.pruning_disabled_filenames(), frozenset())
+        # 服务仍可正常查询
+        result = reopened.query(0.0, 100.0)
+        self.assertEqual(len(result.hits), 12)
+
+
+class VerifyCorrectionInterleaveTests(LegacyStoreTestBase):
+    def test_correction_published_during_verify_keeps_old_evidence_and_old_policy(self):
+        # 让核查读取 CSV 变慢，在读取期间插入一次更正发布
+        original_read_csv = self.store._read_csv
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_read(path):
+            if path.endswith("evening.csv"):
+                started.set()
+                release.wait(timeout=5)
+            return original_read_csv(path)
+
+        self.store._read_csv = slow_read
+        audit_box: dict = {}
+
+        def worker_verify():
+            audit_box["result"] = self.store.verify_shift("晚班")
+
+        tv = threading.Thread(target=worker_verify)
+        tv.start()
+        self.assertTrue(started.wait(timeout=5))
+        # 核查进行中：查询照常完成
+        concurrent = self.store.query(6.5, 9.0)
+        self.assertEqual(concurrent.version, 1)
+        # 更正先发布 v2（新版晚班范围重算为 [3.6, 7.1]）
+        info = self.store.correct("R0001", 2.5)
+        self.assertEqual(info["version"], 2)
+        release.set()
+        tv.join()
+
+        audit = audit_box["result"]
+        # 仍返回核查的版号 v1 与证据
+        self.assertEqual(audit["version"], 1)
+        self.assertEqual(audit["current_version"], 2)
+        self.assertFalse(audit["still_current"])
+        self.assertEqual(audit["action"], "stale_version")
+        self.assertFalse(audit["pruning_disabled"])
+        self.assertEqual(audit["violations"][0]["record_id"], "R0008")
+        # 新版查询策略照旧：无强制打开段
+        result = self.store.query(6.5, 9.0)
+        self.assertEqual(result.version, 2)
+        self.assertEqual(result.forced_segments, [])
+        self.assertEqual(self.store.pruning_disabled_filenames(), frozenset())
+
+    def test_verify_finishes_first_then_correction_resets_disable(self):
+        audit = self.store.verify_shift("晚班")
+        self.assertTrue(audit["pruning_disabled"])
+        # 停用生效期间查询强制打开晚班
+        forced = self.store.query(6.5, 9.0)
+        self.assertIn("R0008", {h["record_id"] for h in forced.hits})
+        # 之后更正发布，停用随换版作废
+        self.store.correct("R0002", 3.2)
+        self.assertEqual(self.store.pruning_disabled_filenames(), frozenset())
+        self.assertEqual(self.store.current().version, 2)
+
+    def test_queries_keep_working_throughout_verify(self):
+        errors: list[str] = []
+
+        def worker_queries():
+            for _ in range(30):
+                try:
+                    r = self.store.query(6.5, 9.0)
+                    if r.version not in (1, 2):
+                        errors.append("出现意外版本")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(str(exc))
+
+        tq = threading.Thread(target=worker_queries)
+        tq.start()
+        self.store.verify_shift("晚班")
+        self.store.correct("R0003", 4.8)
+        tq.join()
+        self.assertEqual(errors, [])
+
+
+class VerifyHttpApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data_root = os.path.join(self.tmp.name, "data")
+        os.makedirs(os.path.join(self.data_root, "versions"), exist_ok=True)
+        write_legacy_seed(self.data_root, version=1)
+        app = create_app(data_root=self.data_root)
+        self.client = app.test_client()
+
+    def test_verify_endpoint_disables_and_query_reports_forced_segment(self):
+        resp = self.client.get("/api/query?low=6.5&high=9.0")
+        data = resp.get_json()
+        self.assertIn("晚班", [s["name"] for s in data["skipped_segments"]])
+        self.assertNotIn("R0008", {h["record_id"] for h in data["hits"]})
+
+        resp = self.client.post("/api/verify", json={"shift": "晚班"})
+        self.assertEqual(resp.status_code, 200)
+        audit = resp.get_json()
+        self.assertEqual(audit["version"], 1)
+        self.assertEqual(audit["violations"][0]["record_id"], "R0008")
+        self.assertTrue(audit["pruning_disabled"])
+
+        resp = self.client.get("/api/query?low=6.5&high=9.0")
+        data = resp.get_json()
+        self.assertEqual([s["name"] for s in data["forced_segments"]], ["晚班"])
+        self.assertIn("R0008", {h["record_id"] for h in data["hits"]})
+        # 白班仍照常剪枝
+        self.assertIn("白班", [s["name"] for s in data["skipped_segments"]])
+
+        resp = self.client.get("/api/segments")
+        segments = {s["name"]: s for s in resp.get_json()["segments"]}
+        self.assertTrue(segments["晚班"]["pruning_disabled"])
+        self.assertIn("R0008", segments["晚班"]["pruning_reason"])
+        self.assertFalse(segments["白班"]["pruning_disabled"])
+
+    def test_verify_endpoint_missing_shift_and_unknown_shift(self):
+        resp = self.client.post("/api/verify", json={})
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post("/api/verify", json={"shift": "未知班"})
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json()["kind"], "shift_not_found")
+
+    def test_verify_endpoint_read_error_returns_500_and_policy_unchanged(self):
+        # 用不可读路径模拟读文件失败：把晚班 CSV 改成目录，open 即失败
+        seg = self.client.get("/api/segments").get_json()
+        evening_path = next(s["path"] for s in seg["segments"] if s["name"] == "晚班")
+        os.replace(evening_path, evening_path + ".bak")
+        os.mkdir(evening_path)
+        try:
+            resp = self.client.post("/api/verify", json={"shift": "晚班"})
+            self.assertEqual(resp.status_code, 500)
+            self.assertEqual(resp.get_json()["kind"], "segment_read_error")
+        finally:
+            os.rmdir(evening_path)
+            os.replace(evening_path + ".bak", evening_path)
+        # 策略照旧：晚班仍被正常剪枝
+        resp = self.client.get("/api/query?low=6.5&high=9.0")
+        self.assertIn("晚班", [s["name"] for s in resp.get_json()["skipped_segments"]])
+
+    def test_verify_then_correct_via_api_resets_disable(self):
+        self.client.post("/api/verify", json={"shift": "晚班"})
+        resp = self.client.post("/api/correct", json={"record_id": "R0001", "new_value": 2.5})
+        self.assertEqual(resp.status_code, 200)
+        seg = self.client.get("/api/segments").get_json()
+        self.assertFalse(any(s["pruning_disabled"] for s in seg["segments"]))
+        q = self.client.get("/api/query?low=6.5&high=9.0").get_json()
+        self.assertEqual(q["forced_segments"], [])
 
 
 if __name__ == "__main__":
